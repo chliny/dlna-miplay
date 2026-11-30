@@ -1,0 +1,11 @@
+# 使用前把 ExecStart 里的占位路径替换为仓库所在目录
+[Unit]
+Description=DLNA to MiPlay bridge
+After=network-online.target
+
+[Service]
+ExecStart=/path/to/dlna-miplay/dlna-miplay --config /path/to/dlna-miplay/dlna-miplay.toml
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
