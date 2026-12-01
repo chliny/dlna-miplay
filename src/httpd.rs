@@ -258,6 +258,9 @@ fn soap(mut request: Request, player: &Player, service: &str) -> Result<()> {
 
 fn dispatch(action: &str, service: &str, body: &str, player: &Player) -> (u16, String) {
     let snap = player.snapshot();
+    if matches!(action, "Play" | "Pause" | "Stop" | "Seek" | "SetAVTransportURI") {
+        log::info!("SOAP {service}#{action}");
+    }
     let ok = |inner: String| (200, xml::soap(service, action, &inner));
     let empty = || ok(String::new());
     match action {

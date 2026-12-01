@@ -170,6 +170,11 @@ fn worker(
     let mut playing_uri = String::new();
     // 当前转码线程句柄：Seek 复用同一个 CastSession，只让转码线程在 ictx 上 seek。
     let mut tc_handle: Option<std::thread::JoinHandle<()>> = None;
+    // 诊断：暂停期间记录接收端已写 AU 数，用于判断 RTP 写线程是否停了。
+    let mut paused_written = u64::MAX;
+    // 诊断：播放中每秒记录一次接收端已写 AU 数，用于定位起播/播放中的断流。
+    let mut last_written = (0u64, Instant::now());
+
     loop {
         let cmd = match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(cmd) => cmd,
@@ -183,6 +188,28 @@ fn worker(
                     sh.transport = if sh.uri.is_empty() { STATE_NO_MEDIA } else { STATE_STOPPED }.to_string();
                     sh.started = None;
                     sh.elapsed_before = Duration::ZERO;
+                } else {
+                    let transport = shared.lock().unwrap().transport.clone();
+                    if let Some(s) = session.as_ref() {
+                        let w: u64 = s.stats().iter().map(|st| st.aus_written).sum();
+                        if transport == STATE_PAUSED {
+                            if w != paused_written {
+                                log::info!("paused: aus_written={w}");
+                                paused_written = w;
+                            }
+                        } else {
+                            let now = Instant::now();
+                            let since = now.duration_since(last_written.1);
+                            if since >= Duration::from_secs(1) {
+                                log::info!(
+                                    "written={w} (+{}) over {:.1}s transport={transport}",
+                                    w.saturating_sub(last_written.0),
+                                    since.as_secs_f64()
+                                );
+                                last_written = (w, now);
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -195,6 +222,7 @@ fn worker(
                     (s.transport == STATE_PAUSED, s.uri.clone())
                 };
                 if paused && playing_uri == uri {
+                    log::info!("cmd Play: resume (same uri)");
                     if let Some(f) = flags.as_ref() {
                         f.paused.store(false, Ordering::SeqCst);
                     }
@@ -230,6 +258,7 @@ fn worker(
                         flags = Some(f);
                         tc_handle = Some(h);
                         playing_uri = uri;
+                        last_written = (0, Instant::now());
                         let mut sh = shared.lock().unwrap();
                         sh.transport = STATE_PLAYING.to_string();
                         sh.started = Some(Instant::now());
@@ -245,17 +274,23 @@ fn worker(
                 }
             }
             Cmd::Pause => {
-                if shared.lock().unwrap().transport == STATE_PLAYING {
+                let transport = shared.lock().unwrap().transport.clone();
+                log::info!("cmd Pause: transport={transport}");
+                if transport == STATE_PLAYING {
                     if let Some(f) = flags.as_ref() {
                         f.paused.store(true, Ordering::SeqCst);
                     }
                     if let Some(s) = session.as_ref() {
-                        let _ = s.pause();
+                        for (ip, r) in s.pause() {
+                            log::info!("[{ip}] pause result: {r:?}");
+                        }
                     }
                     let mut sh = shared.lock().unwrap();
                     sh.elapsed_before = sh.position();
                     sh.started = None;
                     sh.transport = STATE_PAUSED.to_string();
+                } else {
+                    log::warn!("Pause ignored: transport={transport}");
                 }
             }
             Cmd::Seek(secs) => {
@@ -271,6 +306,7 @@ fn worker(
                 if !was_paused && playing_uri == uri && tc_handle.is_some() {
                     if let (Some(f), Some(s)) = (flags.as_mut(), session.as_ref()) {
                         // 让正在运行的转码线程在同一 ictx 上 seek，不重开网络流、不拆会话。
+                        log::info!("seek (reuse session): {pos}s");
                         f.seek.lock().unwrap().replace(pos);
                         // 清掉旧转码可能残留的 AU，并让 cozyting 重锚时间线。
                         let _ = s.switch_source();
@@ -300,6 +336,7 @@ fn worker(
                         flags = Some(f);
                         tc_handle = Some(h);
                         playing_uri = uri;
+                        last_written = (0, Instant::now());
                         let mut sh = shared.lock().unwrap();
                         sh.transport = if was_paused { STATE_PAUSED } else { STATE_PLAYING }.to_string();
                         sh.started = if was_paused { None } else { Some(Instant::now()) };
@@ -483,12 +520,14 @@ fn transcode(
         let _ = ffmpeg::init();
     });
 
+    let open_t0 = Instant::now();
     let mut ictx = format::input(uri)?;
+    let open_ms = open_t0.elapsed().as_millis();
     let dur = ictx.duration();
     if dur > 0 {
         shared.lock().unwrap().duration_secs = dur as f64 / 1_000_000.0;
     }
-    log::info!("opened input {uri}, duration={dur}");
+    log::info!("opened input {uri}, duration={dur} (open took {open_ms}ms)");
     if start_pos > 0.0 {
         let ts = (start_pos * 1_000_000.0) as i64;
         ictx.seek(ts, ..ts).map_err(|e| anyhow!("seek {start_pos}s: {e}"))?;
@@ -518,6 +557,7 @@ fn transcode(
         if let Some(pos) = flags.seek.lock().unwrap().take() {
             let ts = (pos * 1_000_000.0) as i64;
             ictx.seek(ts, ..ts).map_err(|e| anyhow!("seek {pos}s: {e}"))?;
+            log::info!("runtime seek to {pos}s");
             decoder.flush();
             // 编码器/滤镜状态不能跨 seek 复用，重建；ictx 保持打开。
             encoder = open_encoder(bitrate)?;
