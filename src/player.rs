@@ -149,6 +149,10 @@ struct Flags {
     paused: Arc<AtomicBool>,
     /// 解码线程已结束（自然播完或出错）：worker 据此回收 session 并释放音箱锁。
     ended: Arc<AtomicBool>,
+    /// 只停当前转码线程（Seek 复用同一个 CastSession 时不拆连接）。
+    tc_stop: Arc<AtomicBool>,
+    /// 运行期 seek 请求（秒）：复用同一个 ictx，不重新打开网络流。
+    seek: Arc<Mutex<Option<f64>>>,
 }
 
 fn worker(
@@ -164,7 +168,8 @@ fn worker(
     let mut flags: Option<Flags> = None;
     // 当前 session 实际播放的 URI：暂停后只有 URI 未变才 resume，换歌必须重建。
     let mut playing_uri = String::new();
-
+    // 当前转码线程句柄：Seek 复用同一个 CastSession，只让转码线程在 ictx 上 seek。
+    let mut tc_handle: Option<std::thread::JoinHandle<()>> = None;
     loop {
         let cmd = match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(cmd) => cmd,
@@ -172,7 +177,7 @@ fn worker(
                 // 解码线程结束（播完或出错）：回收 session、释放锁，避免卡在 PLAYING。
                 if flags.as_ref().is_some_and(|f| f.ended.load(Ordering::SeqCst)) {
                     log::info!("playback finished: {playing_uri}");
-                    stop_current(&mut session, &mut flags, &locks, &session_id, true);
+                    stop_current(&mut session, &mut flags, &mut tc_handle, &locks, &session_id, true);
                     playing_uri.clear();
                     let mut sh = shared.lock().unwrap();
                     sh.transport = if sh.uri.is_empty() { STATE_NO_MEDIA } else { STATE_STOPPED }.to_string();
@@ -201,7 +206,12 @@ fn worker(
                     sh.transport = STATE_PLAYING.to_string();
                     continue;
                 }
-                stop_current(&mut session, &mut flags, &locks, &session_id, false);
+                // 正在播放同一 URI 时收到重复 Play（部分控制端会周期性发）：
+                // DLNA 语义下应按幂等处理，不能 stop + 从 0 重建，否则每次 Play 都重播一遍。
+                if shared.lock().unwrap().transport == STATE_PLAYING && playing_uri == uri {
+                    continue;
+                }
+                stop_current(&mut session, &mut flags, &mut tc_handle, &locks, &session_id, false);
                 playing_uri.clear();
                 if uri.is_empty() {
                     shared.lock().unwrap().transport = STATE_NO_MEDIA.to_string();
@@ -215,9 +225,10 @@ fn worker(
                     s.duration_secs = 0.0;
                 }
                 match start_cast(&targets, &uri, bitrate, realtime, &shared, 0.0) {
-                    Ok((s, f)) => {
+                    Ok((s, f, h)) => {
                         session = Some(s);
                         flags = Some(f);
+                        tc_handle = Some(h);
                         playing_uri = uri;
                         let mut sh = shared.lock().unwrap();
                         sh.transport = STATE_PLAYING.to_string();
@@ -256,7 +267,21 @@ fn worker(
                     continue;
                 }
                 let pos = secs.max(0.0);
-                stop_current(&mut session, &mut flags, &locks, &session_id, false);
+                // 播放中 Seek：只重启转码线程，保持 MiPlay 会话，避免重连的 1-2 秒静音。
+                if !was_paused && playing_uri == uri && tc_handle.is_some() {
+                    if let (Some(f), Some(s)) = (flags.as_mut(), session.as_ref()) {
+                        // 让正在运行的转码线程在同一 ictx 上 seek，不重开网络流、不拆会话。
+                        f.seek.lock().unwrap().replace(pos);
+                        // 清掉旧转码可能残留的 AU，并让 cozyting 重锚时间线。
+                        let _ = s.switch_source();
+                        let mut sh = shared.lock().unwrap();
+                        sh.transport = STATE_PLAYING.to_string();
+                        sh.elapsed_before = Duration::from_secs_f64(pos);
+                        sh.started = Some(Instant::now());
+                        continue;
+                    }
+                }
+                stop_current(&mut session, &mut flags, &mut tc_handle, &locks, &session_id, false);
                 playing_uri.clear();
                 {
                     let mut sh = shared.lock().unwrap();
@@ -265,7 +290,7 @@ fn worker(
                     sh.started = None;
                 }
                 match start_cast(&targets, &uri, bitrate, realtime, &shared, pos) {
-                    Ok((s, f)) => {
+                    Ok((s, f, h)) => {
                         if was_paused {
                             // 暂停中 seek：停在目标位置，不自动开始播放
                             f.paused.store(true, Ordering::SeqCst);
@@ -273,6 +298,7 @@ fn worker(
                         }
                         session = Some(s);
                         flags = Some(f);
+                        tc_handle = Some(h);
                         playing_uri = uri;
                         let mut sh = shared.lock().unwrap();
                         sh.transport = if was_paused { STATE_PAUSED } else { STATE_PLAYING }.to_string();
@@ -289,7 +315,7 @@ fn worker(
                 }
             }
             Cmd::Stop => {
-                stop_current(&mut session, &mut flags, &locks, &session_id, true);
+                stop_current(&mut session, &mut flags, &mut tc_handle, &locks, &session_id, true);
                 playing_uri.clear();
                 let mut sh = shared.lock().unwrap();
                 sh.transport = if sh.uri.is_empty() { STATE_NO_MEDIA } else { STATE_STOPPED }.to_string();
@@ -327,12 +353,13 @@ fn worker(
             }
         }
     }
-    stop_current(&mut session, &mut flags, &locks, &session_id, true);
+    stop_current(&mut session, &mut flags, &mut tc_handle, &locks, &session_id, true);
 }
 
 fn stop_current(
     session: &mut Option<CastSession>,
     flags: &mut Option<Flags>,
+    tc_handle: &mut Option<std::thread::JoinHandle<()>>,
     locks: &SpeakerLocks,
     owner: &str,
     release: bool,
@@ -342,7 +369,11 @@ fn stop_current(
     }
     if let Some(f) = flags.take() {
         f.stop.store(true, Ordering::SeqCst);
+        f.tc_stop.store(true, Ordering::SeqCst);
         f.paused.store(false, Ordering::SeqCst);
+    }
+    if let Some(h) = tc_handle.take() {
+        let _ = h.join();
     }
     if let Some(s) = session.take() {
         s.stop();
@@ -356,25 +387,33 @@ fn start_cast(
     realtime: bool,
     shared: &Arc<Mutex<Shared>>,
     start_pos: f64,
-) -> Result<(CastSession, Flags)> {
+) -> Result<(CastSession, Flags, std::thread::JoinHandle<()>)> {
     let flags = Flags {
         stop: Arc::new(AtomicBool::new(false)),
         paused: Arc::new(AtomicBool::new(false)),
         ended: Arc::new(AtomicBool::new(false)),
+        tc_stop: Arc::new(AtomicBool::new(false)),
+        seek: Arc::new(Mutex::new(None)),
     };
     let (tx, rx) = channel::<CapturedAu>();
 
     let uri2 = uri.to_string();
     let bitrate2 = bitrate.to_string();
     let flags2 = flags.clone();
+    let tc_stop2 = flags.tc_stop.clone();
     let shared2 = shared.clone();
-    std::thread::spawn(move || {
-        if let Err(e) = transcode(&uri2, &bitrate2, realtime, tx, &flags2, &shared2, start_pos) {
-            if !flags2.stop.load(Ordering::SeqCst) {
+    let handle = std::thread::spawn(move || {
+        if let Err(e) =
+            transcode(&uri2, &bitrate2, realtime, tx, &flags2, &tc_stop2, &shared2, start_pos)
+        {
+            if !flags2.stop.load(Ordering::SeqCst) && !tc_stop2.load(Ordering::SeqCst) {
                 log::error!("transcode error: {e:#}");
             }
         }
-        flags2.ended.store(true, Ordering::SeqCst);
+        // Seek 引起的转码停止不算播放结束，避免 worker 误判并释放会话。
+        if !flags2.stop.load(Ordering::SeqCst) && !tc_stop2.load(Ordering::SeqCst) {
+            flags2.ended.store(true, Ordering::SeqCst);
+        }
     });
 
     // 起播前由控制器设过的音量/静音（静音按音量 0 模拟）必须在新 session 上生效，
@@ -407,7 +446,7 @@ fn start_cast(
                     log::warn!("[{ip}] set_volume({volume}) failed: {e}");
                 }
             }
-            Ok((s, flags))
+            Ok((s, flags, handle))
         }
         Err(e) => {
             flags.stop.store(true, Ordering::SeqCst);
@@ -416,12 +455,26 @@ fn start_cast(
     }
 }
 
+fn open_encoder(bitrate: &str) -> Result<codec::encoder::Audio> {
+    let codec = codec::encoder::find_by_name("aac").ok_or_else(|| anyhow!("aac encoder missing"))?;
+    let ectx = codec::context::Context::new_with_codec(codec);
+    let mut enc = ectx.encoder().audio()?;
+    enc.set_rate(48000);
+    enc.set_channel_layout(ChannelLayout::STEREO);
+    enc.set_format(ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar));
+    enc.set_bit_rate(parse_bitrate(bitrate));
+    enc.set_time_base((1, 48000));
+    enc.open_as(codec).map_err(Into::into)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn transcode(
     uri: &str,
     bitrate: &str,
     realtime: bool,
     tx: Sender<CapturedAu>,
     flags: &Flags,
+    tc_stop: &Arc<AtomicBool>,
     shared: &Arc<Mutex<Shared>>,
     start_pos: f64,
 ) -> Result<()> {
@@ -450,43 +503,59 @@ fn transcode(
     let mut decoder = context.decoder().audio()?;
     decoder.set_parameters(input.parameters())?;
 
-    let codec = codec::encoder::find_by_name("aac").ok_or_else(|| anyhow!("aac encoder missing"))?;
-    let ectx = codec::context::Context::new_with_codec(codec);
-    let mut enc = ectx.encoder().audio()?;
-    enc.set_rate(48000);
-    enc.set_channel_layout(ChannelLayout::STEREO);
-    enc.set_format(ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar));
-    enc.set_bit_rate(parse_bitrate(bitrate));
-    enc.set_time_base((1, 48000));
-    let mut encoder = enc.open_as(codec)?;
+    let mut encoder = open_encoder(bitrate)?;
     log::info!("encoder opened");
 
     let mut graph = make_filter(&decoder, &encoder)?;
     log::info!("filter ready");
     let au_period = Duration::from_micros(1024 * 1_000_000 / 48_000);
+    // 下一帧的计划发送时刻：按帧间隔递增而不是每帧固定 sleep，
+    // 用于补偿解码/编码耗时，避免发送速率低于实时导致接收端欠载。
+    let mut next_due: Option<Instant> = None;
 
-    for (stream, mut packet) in ictx.packets() {
-        if flags.stop.load(Ordering::SeqCst) {
-            break;
-        }
-        while flags.paused.load(Ordering::SeqCst) && !flags.stop.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if stream.index() != stream_index {
+    loop {
+        // 运行期 seek：复用同一个 ictx，避免重新打开网络流重读 moov（B 站 mp4 可达 6.8MB）。
+        if let Some(pos) = flags.seek.lock().unwrap().take() {
+            let ts = (pos * 1_000_000.0) as i64;
+            ictx.seek(ts, ..ts).map_err(|e| anyhow!("seek {pos}s: {e}"))?;
+            decoder.flush();
+            // 编码器/滤镜状态不能跨 seek 复用，重建；ictx 保持打开。
+            encoder = open_encoder(bitrate)?;
+            graph = make_filter(&decoder, &encoder)?;
+            next_due = None;
             continue;
         }
-        packet.rescale_ts(stream.time_base(), decoder.time_base());
+        if flags.stop.load(Ordering::SeqCst) || tc_stop.load(Ordering::SeqCst) {
+            break;
+        }
+        while flags.paused.load(Ordering::SeqCst)
+            && !flags.stop.load(Ordering::SeqCst)
+            && !tc_stop.load(Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (idx, tb, mut packet) = {
+            let mut packets = ictx.packets();
+            match packets.next() {
+                Some((stream, packet)) => (stream.index(), stream.time_base(), packet),
+                None => break,
+            }
+        };
+        if idx != stream_index {
+            continue;
+        }
+        packet.rescale_ts(tb, decoder.time_base());
         decoder.send_packet(&packet).map_err(|e| anyhow!("decoder send_packet: {e}"))?;
-        drain_decoder(&mut decoder, &mut graph, &mut encoder, &tx, flags, realtime, au_period)?;
+        drain_decoder(&mut decoder, &mut graph, &mut encoder, &tx, flags, tc_stop, realtime, au_period, &mut next_due)?;
     }
     if !flags.stop.load(Ordering::SeqCst) {
         decoder.send_eof()?;
-        drain_decoder(&mut decoder, &mut graph, &mut encoder, &tx, flags, realtime, au_period)?;
+        drain_decoder(&mut decoder, &mut graph, &mut encoder, &tx, flags, tc_stop, realtime, au_period, &mut next_due)?;
         // aresample 等滤镜内部还压着若干样本，必须 flush 后再收一次，否则尾部被丢
         graph.get("in").unwrap().source().flush()?;
-        drain_filtered(&mut graph, &mut encoder, &tx, flags, realtime, au_period)?;
+        drain_filtered(&mut graph, &mut encoder, &tx, flags, tc_stop, realtime, au_period, &mut next_due)?;
         encoder.send_eof()?;
-        drain_packets(&mut encoder, &tx, flags, realtime, au_period)?;
+        drain_packets(&mut encoder, &tx, flags, tc_stop, realtime, au_period, &mut next_due)?;
     }
     Ok(())
 }
@@ -528,14 +597,17 @@ fn make_filter(
     Ok(graph)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drain_decoder(
     decoder: &mut codec::decoder::Audio,
     graph: &mut filter::Graph,
     encoder: &mut codec::encoder::Audio,
     tx: &Sender<CapturedAu>,
     flags: &Flags,
+    tc_stop: &Arc<AtomicBool>,
     realtime: bool,
     au_period: Duration,
+    next_due: &mut Option<Instant>,
 ) -> Result<()> {
     let mut decoded = frame::Audio::empty();
     while decoder.receive_frame(&mut decoded).is_ok() {
@@ -550,19 +622,22 @@ fn drain_decoder(
             .source()
             .add(&decoded)
             .map_err(|e| anyhow!("filter add: {e}"))?;
-        drain_filtered(graph, encoder, tx, flags, realtime, au_period)?;
+        drain_filtered(graph, encoder, tx, flags, tc_stop, realtime, au_period, next_due)?;
     }
     Ok(())
 }
 
 /// 从滤镜输出端取帧编码：正常解码路径与 EOF flush 之后都走这里。
+#[allow(clippy::too_many_arguments)]
 fn drain_filtered(
     graph: &mut filter::Graph,
     encoder: &mut codec::encoder::Audio,
     tx: &Sender<CapturedAu>,
     flags: &Flags,
+    tc_stop: &Arc<AtomicBool>,
     realtime: bool,
     au_period: Duration,
+    next_due: &mut Option<Instant>,
 ) -> Result<()> {
     let mut filtered = frame::Audio::empty();
     while graph.get("out").unwrap().sink().frame(&mut filtered).is_ok() {
@@ -578,21 +653,24 @@ fn drain_filtered(
         encoder
             .send_frame(&filtered)
             .map_err(|e| anyhow!("encoder send_frame: {e}"))?;
-        drain_packets(encoder, tx, flags, realtime, au_period)?;
+        drain_packets(encoder, tx, flags, tc_stop, realtime, au_period, next_due)?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drain_packets(
     encoder: &mut codec::encoder::Audio,
     tx: &Sender<CapturedAu>,
     flags: &Flags,
+    tc_stop: &Arc<AtomicBool>,
     realtime: bool,
     au_period: Duration,
+    next_due: &mut Option<Instant>,
 ) -> Result<()> {
     let mut packet = ffmpeg::Packet::empty();
     while encoder.receive_packet(&mut packet).is_ok() {
-        if flags.stop.load(Ordering::SeqCst) {
+        if flags.stop.load(Ordering::SeqCst) || tc_stop.load(Ordering::SeqCst) {
             return Ok(());
         }
         if tx
@@ -605,7 +683,18 @@ fn drain_packets(
             return Ok(());
         }
         if realtime {
-            std::thread::sleep(au_period);
+            // 起播时先预填约 2 秒音频：否则 runway（14 AU ≈ 0.3s）播完后
+            // 转码供给稍有抖动就会断音（表现为“一小段声音后又没声”）。
+            let due = next_due.get_or_insert_with(|| {
+                Instant::now()
+                    .checked_sub(Duration::from_secs(2))
+                    .unwrap_or_else(Instant::now)
+            });
+            *due += au_period;
+            let now = Instant::now();
+            if *due > now {
+                std::thread::sleep(*due - now);
+            }
         }
     }
     Ok(())
