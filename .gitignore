@@ -3,12 +3,15 @@
 __pycache__/
 *.pyc
 
-# 本地配置（含真实设备信息）
+# 本地配置
 /dlna-miplay.toml
+
+/AGENTS.md
+.plan/
 
 # 运行日志与备份
 *.log
 *.bak
 
-# 本地测试脚本（不要写成 test*，否则 tests/ 也会被忽略）
+# 本地测试脚本
 /test_*.py
